@@ -231,6 +231,7 @@ async def admin_list_users(
             "email": 1, "phone": 1, "name": 1, "role": 1,
             "admin_id": 1, "superuser_id": 1, "devices": 1,
             "last_logged_in": 1, "last_logged_out": 1,
+            "dashboard_access": 1, "geofence_access": 1,
             "geofence_create_access": 1, "fence_create_access": 1,
             "created_at": 1,
         }
