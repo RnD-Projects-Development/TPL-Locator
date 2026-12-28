@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx'
 import React, { useState, useRef, useEffect, useContext, useCallback, useMemo } from 'react'
 import { useSearchParams, useLocation } from 'react-router-dom'
 import Pagination from '@mui/material/Pagination'
@@ -1273,7 +1274,7 @@ export default function Devices() {
   const { isAdmin: rawIsAdmin, isSuperUser } = useAuth()
   const isAdmin = rawIsAdmin || isSuperUser
   const chrome = useDashboardChrome()
-  const { bindDevice, adminAssignDeviceToUser, checkDeviceAvailability, getDevices, getLatestLocationsBatch, getCategories } = useCityTag()
+  const { bindDevice, adminAssignDeviceToUser, checkDeviceAvailability, getDevices, getLatestLocationsBatch, getCategories, previewDeviceNameImport, confirmDeviceNameImport } = useCityTag()
   const { devices: cacheDevices } = useDeviceCache()
   const { recordBind } = useBindCache()
   const { users } = useUserCache()
@@ -1297,6 +1298,14 @@ export default function Devices() {
   const [bindLoading,      setBindLoading]       = useState(false)
   const [bindError,        setBindError]         = useState('')
   const [exporting,        setExporting]         = useState(false)
+  // Device Display Name Excel import modal state
+  const [nameImportFile, setNameImportFile] = useState(null)
+  const [nameImportPreview, setNameImportPreview] = useState(null)
+  const [nameImportResult, setNameImportResult] = useState(null)
+  const [nameImportError, setNameImportError] = useState("")
+  const [nameImportConfirmed, setNameImportConfirmed] = useState(false)
+  const [nameImportBusy, setNameImportBusy] = useState(false)
+  const [showNameImport, setShowNameImport] = useState(false)
 
   // ── SN availability check (non-admin bind flow: typed SN, no dropdown) ────
   const [snCheck, setSnCheck] = useState({ status: 'idle', name: null }) // idle | checking | available | taken | notfound
@@ -1380,6 +1389,90 @@ export default function Devices() {
     }
   }
 
+
+  const resetNameImport = useCallback(() => {
+    setNameImportFile(null)
+    setNameImportPreview(null)
+    setNameImportResult(null)
+    setNameImportError("")
+    setNameImportConfirmed(false)
+    setNameImportBusy(false)
+  }, [])
+
+  const downloadNameImportTemplate = useCallback(() => {
+    const worksheet = XLSX.utils.aoa_to_sheet([
+      ["TPL Card Number", "Name"],
+    ])
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Device Names")
+    XLSX.writeFile(workbook, "device-name-import-template.xlsx")
+  }, [])
+
+  const handleNameImportFileChange = useCallback((event) => {
+    const file = event.target.files?.[0] || null
+
+    setNameImportFile(file)
+    setNameImportPreview(null)
+    setNameImportResult(null)
+    setNameImportError("")
+    setNameImportConfirmed(false)
+  }, [])
+
+  const handleNameImportPreview = useCallback(async () => {
+    if (!nameImportFile || nameImportBusy) return
+
+    setNameImportBusy(true)
+    setNameImportPreview(null)
+    setNameImportError("")
+    setNameImportResult(null)
+    setNameImportConfirmed(false)
+
+    try {
+      const result = await previewDeviceNameImport(nameImportFile)
+      setNameImportPreview(result)
+    } catch (error) {
+      setNameImportError(
+        error?.message || "Unable to preview this Excel file."
+      )
+    } finally {
+      setNameImportBusy(false)
+    }
+  }, [nameImportFile, nameImportBusy, previewDeviceNameImport])
+
+  const handleNameImportConfirm = useCallback(async () => {
+    if (
+      !nameImportFile ||
+      !nameImportPreview ||
+      !nameImportConfirmed ||
+      nameImportBusy ||
+      Number(nameImportPreview.ready || 0) < 1
+    ) {
+      return
+    }
+
+    setNameImportBusy(true)
+    setNameImportError("")
+
+    try {
+      const result = await confirmDeviceNameImport(nameImportFile)
+      setNameImportResult(result)
+
+      invalidateFleetCache()
+      setRefreshKey((value) => value + 1)
+    } catch (error) {
+      setNameImportError(
+        error?.message || "Unable to confirm the Display Name import."
+      )
+    } finally {
+      setNameImportBusy(false)
+    }
+  }, [
+    nameImportFile,
+    nameImportPreview,
+    nameImportConfirmed,
+    nameImportBusy,
+    confirmDeviceNameImport,
+  ])
   const handleExportCSV = useCallback(async () => {
     if (exporting) return
     setExporting(true)
@@ -1465,6 +1558,34 @@ export default function Devices() {
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: '0.5rem', padding: '0 0.25rem' }}>
+    {isAdmin && (
+      <div style={{
+        display: "flex",
+        justifyContent: "flex-end",
+        alignItems: "center",
+        gap: "0.5rem",
+        flexShrink: 0,
+      }}>
+        <button
+          type="button"
+          onClick={() => {
+            resetNameImport()
+            setShowNameImport(true)
+          }}
+          style={{
+            border: "1px solid var(--border, #d1d5db)",
+            borderRadius: "8px",
+            padding: "0.5rem 0.8rem",
+            background: "var(--surface, #fff)",
+            color: "var(--text, #111827)",
+            cursor: "pointer",
+            fontWeight: 600,
+          }}
+        >
+          Import Display Names
+        </button>
+      </div>
+    )}
 
       {/* ── Content — fills remaining height ─────────────────────────────────── */}
       <div style={{ flex: 1, overflow: 'hidden', minHeight: 0, position: 'relative' }}>
@@ -1517,7 +1638,449 @@ export default function Devices() {
       </div>
 
       {/* ── Bind Device modal ────────────────────────────────────────────── */}
-      {showBindModal && (
+      {showNameImport && isAdmin && (
+      <ModalPortal>
+        <div
+          style={modalOverlay}
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !nameImportBusy) {
+              setShowNameImport(false)
+              resetNameImport()
+            }
+          }}
+        >
+          <div
+            style={{
+              ...modalPanel,
+              width: "min(960px, calc(100vw - 32px))",
+              maxWidth: "960px",
+              maxHeight: "90vh",
+              overflowY: "auto",
+              padding: "1.25rem",
+            }}
+          >
+            <div style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: "1rem",
+              marginBottom: "1rem",
+            }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: "1.15rem" }}>
+                  Import Device Display Names
+                </h2>
+                <p style={{
+                  margin: "0.35rem 0 0",
+                  color: "var(--muted, #6b7280)",
+                  fontSize: "0.85rem",
+                }}>
+                  Match TPL Card Numbers and preview proposed name changes.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={nameImportBusy}
+                onClick={() => {
+                  setShowNameImport(false)
+                  resetNameImport()
+                }}
+                aria-label="Close"
+                style={{
+                  border: 0,
+                  background: "transparent",
+                  cursor: nameImportBusy ? "not-allowed" : "pointer",
+                  fontSize: "1.4rem",
+                }}
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{
+              border: "1px solid var(--border, #d1d5db)",
+              borderRadius: "8px",
+              padding: "0.85rem",
+              marginBottom: "1rem",
+            }}>
+              <strong style={{ display: "block", marginBottom: "0.4rem" }}>
+                1. Download the template
+              </strong>
+              <p style={{
+                margin: "0 0 0.65rem",
+                fontSize: "0.85rem",
+                color: "var(--muted, #6b7280)",
+              }}>
+                Use the exact columns: TPL Card Number and Name.
+              </p>
+              <button
+                type="button"
+                onClick={downloadNameImportTemplate}
+                disabled={nameImportBusy}
+                style={{
+                  border: "1px solid var(--border, #d1d5db)",
+                  borderRadius: "6px",
+                  padding: "0.45rem 0.7rem",
+                  cursor: "pointer",
+                  background: "var(--surface, #fff)",
+                }}
+              >
+                Download Excel Template
+              </button>
+            </div>
+
+            <div style={{
+              border: "1px solid var(--border, #d1d5db)",
+              borderRadius: "8px",
+              padding: "0.85rem",
+              marginBottom: "1rem",
+            }}>
+              <strong style={{ display: "block", marginBottom: "0.5rem" }}>
+                2. Select an Excel workbook
+              </strong>
+              <input
+                type="file"
+                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                disabled={nameImportBusy}
+                onChange={handleNameImportFileChange}
+              />
+              {nameImportFile && (
+                <p style={{
+                  margin: "0.5rem 0 0",
+                  fontSize: "0.85rem",
+                  overflowWrap: "anywhere",
+                }}>
+                  Selected: {nameImportFile.name}
+                </p>
+              )}
+              <div style={{ marginTop: "0.75rem" }}>
+                <button
+                  type="button"
+                  disabled={!nameImportFile || nameImportBusy}
+                  onClick={handleNameImportPreview}
+                  style={{
+                    border: 0,
+                    borderRadius: "6px",
+                    padding: "0.55rem 0.9rem",
+                    background: "var(--primary, #2563eb)",
+                    color: "#fff",
+                    cursor: !nameImportFile || nameImportBusy ? "not-allowed" : "pointer",
+                    opacity: !nameImportFile || nameImportBusy ? 0.55 : 1,
+                  }}
+                >
+                  {nameImportBusy ? "Please wait…" : "Preview Import"}
+                </button>
+              </div>
+            </div>
+
+            {nameImportError && (
+              <div role="alert" style={{
+                padding: "0.7rem",
+                borderRadius: "6px",
+                marginBottom: "1rem",
+                color: "#991b1b",
+                background: "#fee2e2",
+                overflowWrap: "anywhere",
+              }}>
+                {nameImportError}
+              </div>
+            )}
+
+            {nameImportPreview && (
+              <div style={{ marginBottom: "1rem" }}>
+                <strong style={{ display: "block", marginBottom: "0.6rem" }}>
+                  3. Review validation results
+                </strong>
+
+                <div style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "0.5rem",
+                  marginBottom: "0.75rem",
+                  fontSize: "0.82rem",
+                }}>
+                  <span>Sheet: {nameImportPreview.sheet_name || "—"}</span>
+                  <span>· Header row: {nameImportPreview.header_row ?? "—"}</span>
+                  <span>· Rows: {nameImportPreview.total_rows ?? 0}</span>
+                </div>
+
+                <div style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "0.45rem",
+                  marginBottom: "0.85rem",
+                }}>
+                  {[
+                    ["Ready", "ready"],
+                    ["Invalid", "invalid"],
+                    ["Duplicate card", "duplicate"],
+                    ["Duplicate name", "duplicate_name"],
+                    ["Ambiguous", "ambiguous"],
+                    ["Not found", "not_found"],
+                    ["Not owned", "not_owned"],
+                  ].map(([label, key]) => (
+                    <span
+                      key={key}
+                      style={{
+                        padding: "0.3rem 0.5rem",
+                        borderRadius: "5px",
+                        background: "var(--surface-muted, #f3f4f6)",
+                        fontSize: "0.78rem",
+                      }}
+                    >
+                      {label}: {nameImportPreview[key] ?? 0}
+                    </span>
+                  ))}
+                </div>
+
+                <div style={{
+                  overflowX: "auto",
+                  border: "1px solid var(--border, #d1d5db)",
+                  borderRadius: "7px",
+                  maxHeight: "360px",
+                  overflowY: "auto",
+                }}>
+                  <table style={{
+                    width: "100%",
+                    borderCollapse: "collapse",
+                    fontSize: "0.8rem",
+                    minWidth: "760px",
+                  }}>
+                    <thead>
+                      <tr style={{
+                        position: "sticky",
+                        top: 0,
+                        background: "var(--surface, #fff)",
+                        zIndex: 1,
+                      }}>
+                        {[
+                          "Row",
+                          "TPL Card Number",
+                          "Matched Device SN",
+                          "Current Name",
+                          "Proposed Name",
+                          "Status",
+                          "Reason",
+                        ].map((heading) => (
+                          <th
+                            key={heading}
+                            style={{
+                              textAlign: "left",
+                              padding: "0.55rem",
+                              borderBottom: "1px solid var(--border, #d1d5db)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {heading}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(nameImportPreview.rows || []).map((row, index) => (
+                        <tr key={`${row.row_number ?? index}-${index}`}>
+                          {[
+                            row.row_number ?? "—",
+                            row.card_number ?? "—",
+                            row.device_sn ?? "—",
+                            row.current_name ?? "—",
+                            row.name ?? "—",
+                            row.status ?? "—",
+                            row.reason ?? "—",
+                          ].map((value, cellIndex) => (
+                            <td
+                              key={cellIndex}
+                              style={{
+                                padding: "0.5rem",
+                                borderBottom: "1px solid var(--border, #e5e7eb)",
+                                verticalAlign: "top",
+                                overflowWrap: "anywhere",
+                                color: cellIndex === 5 && row.status !== "ready"
+                                  ? "#b45309"
+                                  : "inherit",
+                                fontWeight: cellIndex === 5 ? 600 : 400,
+                              }}
+                            >
+                              {String(value)}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div style={{
+                  marginTop: "1rem",
+                  padding: "0.8rem",
+                  borderRadius: "7px",
+                  border: "1px solid var(--border, #d1d5db)",
+                }}>
+                  <strong>4. Confirm the changes</strong>
+                  <p style={{
+                    margin: "0.45rem 0",
+                    fontSize: "0.85rem",
+                  }}>
+                    Confirmation submits this same workbook again. The server
+                    revalidates it before applying changes.
+                  </p>
+                  <p style={{
+                    margin: "0.45rem 0",
+                    fontSize: "0.85rem",
+                    fontWeight: 600,
+                  }}>
+                    Only the device Display Name will be changed. Device
+                    assignment, category, client, and ownership will not be changed.
+                  </p>
+
+                  <label style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: "0.55rem",
+                    marginTop: "0.75rem",
+                    fontSize: "0.85rem",
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={nameImportConfirmed}
+                      disabled={nameImportBusy}
+                      onChange={(event) => setNameImportConfirmed(event.target.checked)}
+                    />
+                    I have reviewed the preview and authorize the ready name changes.
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={
+                      nameImportBusy ||
+                      !nameImportConfirmed ||
+                      Number(nameImportPreview.ready || 0) < 1
+                    }
+                    onClick={handleNameImportConfirm}
+                    style={{
+                      marginTop: "0.8rem",
+                      border: 0,
+                      borderRadius: "6px",
+                      padding: "0.6rem 0.95rem",
+                      background: "#15803d",
+                      color: "#fff",
+                      cursor: nameImportBusy || !nameImportConfirmed ||
+                        Number(nameImportPreview.ready || 0) < 1
+                        ? "not-allowed"
+                        : "pointer",
+                      opacity: nameImportBusy || !nameImportConfirmed ||
+                        Number(nameImportPreview.ready || 0) < 1
+                        ? 0.55
+                        : 1,
+                    }}
+                  >
+                    {nameImportBusy ? "Processing…" : "Confirm Display Name Changes"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {nameImportResult && (
+              <div style={{
+                border: "1px solid var(--border, #d1d5db)",
+                borderRadius: "8px",
+                padding: "0.85rem",
+                marginTop: "1rem",
+              }}>
+                <strong>Import execution report</strong>
+                <div style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "1rem",
+                  margin: "0.6rem 0",
+                  fontSize: "0.9rem",
+                }}>
+                  <span>Updated: {nameImportResult.updated ?? 0}</span>
+                  <span>Failed: {nameImportResult.failed ?? 0}</span>
+                </div>
+
+                {(nameImportResult.rows || []).length > 0 && (
+                  <div style={{ overflowX: "auto", maxHeight: "260px" }}>
+                    <table style={{
+                      width: "100%",
+                      borderCollapse: "collapse",
+                      fontSize: "0.8rem",
+                    }}>
+                      <thead>
+                        <tr>
+                          {["Row", "Card Number", "Device SN", "Name", "Status", "Reason"].map((heading) => (
+                            <th
+                              key={heading}
+                              style={{
+                                textAlign: "left",
+                                padding: "0.5rem",
+                                borderBottom: "1px solid var(--border, #d1d5db)",
+                              }}
+                            >
+                              {heading}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {nameImportResult.rows.map((row, index) => (
+                          <tr key={`${row.row_number ?? index}-${index}`}>
+                            {[
+                              row.row_number ?? "—",
+                              row.card_number ?? "—",
+                              row.device_sn ?? "—",
+                              row.name ?? "—",
+                              row.status ?? "—",
+                              row.reason ?? "—",
+                            ].map((value, cellIndex) => (
+                              <td
+                                key={cellIndex}
+                                style={{
+                                  padding: "0.5rem",
+                                  borderBottom: "1px solid var(--border, #e5e7eb)",
+                                  overflowWrap: "anywhere",
+                                }}
+                              >
+                                {String(value)}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              marginTop: "1rem",
+            }}>
+              <button
+                type="button"
+                disabled={nameImportBusy}
+                onClick={() => {
+                  setShowNameImport(false)
+                  resetNameImport()
+                }}
+                style={{
+                  border: "1px solid var(--border, #d1d5db)",
+                  borderRadius: "6px",
+                  padding: "0.5rem 0.85rem",
+                  background: "var(--surface, #fff)",
+                  cursor: "pointer",
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      </ModalPortal>
+    )}
+    {showBindModal && (
         <ModalPortal>
           <div onClick={closeBindModal} style={modalOverlay}>
             <div onClick={e => e.stopPropagation()} style={{ ...modalPanel, width: '100%', maxWidth: 420, padding: 24, marginTop: 40 }}>

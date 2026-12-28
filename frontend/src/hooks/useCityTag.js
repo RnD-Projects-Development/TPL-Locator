@@ -3,6 +3,71 @@
 import { useCallback } from "react";
 import { useAuth } from "../context/AuthContext.jsx";
 
+
+async function apiUpload(path, file, accessToken, onUnauthorized) {
+  if (!file) {
+    throw new Error("Please select an Excel file.");
+  }
+
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const headers = {};
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+
+  const url = `${API_BASE_URL}${path}`;
+
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: formData,
+    });
+  } catch {
+    throw new Error("Unable to reach the server. Please try again.");
+  }
+
+  if (response.status === 401) {
+    if (typeof onUnauthorized === "function") {
+      onUnauthorized();
+    }
+    throw new Error("Your session has expired. Please sign in again.");
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  let payload = null;
+
+  if (contentType.includes("application/json")) {
+    try {
+      payload = await response.json();
+    } catch {
+      throw new Error("The server returned an invalid response.");
+    }
+  } else {
+    const responseText = await response.text();
+    payload = responseText ? { detail: responseText } : null;
+  }
+
+  if (!response.ok) {
+    const detail =
+      payload?.detail ||
+      payload?.message ||
+      payload?.error ||
+      `Request failed (${response.status}).`;
+
+    const safeMessage =
+      typeof detail === "string"
+        ? detail
+        : "The Excel import request could not be completed.";
+
+    throw new Error(safeMessage.slice(0, 500));
+  }
+
+  return payload;
+}
 const API_BASE_URL = import.meta.env.DEV ? "" : (import.meta.env.VITE_API_BASE_URL || "");
 
 // History timestamps are stored as PKT wall-clock (each vendor's raw time is
@@ -211,6 +276,27 @@ export function useCityTag() {
     [accessToken, logout]
   );
 
+  const previewDeviceNameImport = useCallback(
+    async (file) =>
+      apiUpload(
+        "/api/devices/import-names/preview",
+        file,
+        accessToken,
+        logout
+      ),
+    [accessToken, logout]
+  );
+
+  const confirmDeviceNameImport = useCallback(
+    async (file) =>
+      apiUpload(
+        "/api/devices/import-names/confirm",
+        file,
+        accessToken,
+        logout
+      ),
+    [accessToken, logout]
+  );
   const getDevices = useCallback(
     async ({ page, limit, search, status, device_type, search_scope } = {}) => {
       const params = new URLSearchParams();
@@ -559,6 +645,7 @@ export function useCityTag() {
   return {
     login, requestLoginOtp, adminLogin, signup, requestPasswordReset, resetPasswordWithOtp,
     getMyProfile, updateMyProfile,
+    previewDeviceNameImport, confirmDeviceNameImport,
     getDevices, getDevicesSummary, getDeviceBySn, getAvailableDevices, checkDeviceAvailability, getUsers, adminGetUsers, adminGetSuperusers, adminCreateUser,
     adminAssignDeviceToUser, adminAssignDeviceSuperuser, adminUnassignDeviceFromUser, adminDeleteUser, adminUpdateUser,
     adminUpdateDevice, updateDevice,
