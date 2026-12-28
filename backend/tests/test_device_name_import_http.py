@@ -1033,4 +1033,3 @@ class TestRequestBodyConcurrencyHardening(unittest.IsolatedAsyncioTestCase):
             await middleware(scope, receive, send)
 
         self.assertEqual(middleware._active_requests, 0)
-
