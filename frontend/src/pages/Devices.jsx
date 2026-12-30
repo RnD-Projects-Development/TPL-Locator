@@ -1573,14 +1573,18 @@ export default function Devices() {
             setShowNameImport(true)
           }}
           style={{
-            border: "1px solid var(--border, #d1d5db)",
-            borderRadius: "8px",
-            padding: "0.5rem 0.8rem",
-            background: "var(--surface, #fff)",
-            color: "var(--text, #111827)",
+            display: "flex",
+            alignItems: "center",
+            gap: "7px",
+            border: "1px solid #A72C32",
+            borderRadius: "10px",
+            padding: "8px 16px",
+            background: "#A72C32",
+            color: "#FFFFFF",
             cursor: "pointer",
-            fontWeight: 600,
-          }}
+            fontSize: "13px",
+            fontWeight: 700,
+            flexShrink: 0,}}
         >
           Import Display Names
         </button>
@@ -1652,6 +1656,18 @@ export default function Devices() {
           <div
             style={{
               ...modalPanel,
+              background: isLight ? "#FFFFFF" : modalPanel.background,
+              border: isLight ? "1px solid #D1D5DB" : modalPanel.border,
+              boxShadow: isLight
+                ? "0 24px 64px rgba(0,0,0,0.18)"
+                : modalPanel.boxShadow,
+              color: isLight ? "#111827" : "#F4F4F5",
+              "--border": isLight ? "#D1D5DB" : "rgba(255,255,255,0.12)",
+              "--surface": isLight ? "#FFFFFF" : "#18181B",
+              "--surface-muted": isLight ? "#F3F4F6" : "rgba(255,255,255,0.07)",
+              "--muted": isLight ? "#4B5563" : "rgba(255,255,255,0.65)",
+              "--primary": "#A72C32",
+              "--modal-text": isLight ? "#111827" : "#F4F4F5",
               width: "min(960px, calc(100vw - 32px))",
               maxWidth: "960px",
               maxHeight: "90vh",
@@ -1723,6 +1739,7 @@ export default function Devices() {
                   padding: "0.45rem 0.7rem",
                   cursor: "pointer",
                   background: "var(--surface, #fff)",
+                  color: "var(--modal-text, inherit)",
                 }}
               >
                 Download Excel Template
@@ -1778,8 +1795,8 @@ export default function Devices() {
                 padding: "0.7rem",
                 borderRadius: "6px",
                 marginBottom: "1rem",
-                color: "#991b1b",
-                background: "#fee2e2",
+                color: isLight ? "#991b1b" : "#FCA5A5",
+                background: isLight ? "#fee2e2" : "rgba(127,29,29,0.28)",
                 overflowWrap: "anywhere",
               }}>
                 {nameImportError}
@@ -2070,6 +2087,7 @@ export default function Devices() {
                   borderRadius: "6px",
                   padding: "0.5rem 0.85rem",
                   background: "var(--surface, #fff)",
+                  color: "var(--modal-text, inherit)",
                   cursor: "pointer",
                 }}
               >
