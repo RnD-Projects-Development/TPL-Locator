@@ -3,7 +3,7 @@ import logging
 import re
 from typing import Annotated, List, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, File, UploadFile
 from pydantic import BaseModel
 
 from app.dependencies import get_current_account, get_mongo_service
@@ -11,6 +11,11 @@ from app.models.admin import AdminInDB, SuperUserInDB
 from app.models.user import UserInDB
 from app.services.mongodb import MongoService
 from app.services.device_binding import bind_device_service, unbind_device_service
+from app.services.device_name_import import (
+    ImportWorkbookError,
+    MAX_WORKBOOK_BYTES,
+    parse_device_name_workbook,
+)
 from bson import ObjectId
 
 
@@ -1078,3 +1083,471 @@ async def update_device(
 ):
     """Update a device for both admins and users by checking the account role."""
     return await _update_device_for_account(current_account, sn, payload, mongo)
+
+# DEVICE_NAME_IMPORT_API_V1
+# Excel device-name import: preview is read-only; confirmation revalidates
+# the uploaded workbook against current database state before every update.
+
+
+def _device_name_import_is_owned(account, device_doc: dict) -> bool:
+    """Check current device ownership for the authenticated account."""
+    if isinstance(account, SuperUserInDB):
+        return str(device_doc.get("superuser_id") or "") == str(account.id)
+
+    if isinstance(account, AdminInDB):
+        return str(device_doc.get("admin_id") or "") == str(account.id)
+
+    if isinstance(account, UserInDB):
+        return str(device_doc.get("user_id") or "") == str(account.id)
+
+    return False
+
+
+
+DEVICE_NAME_LOOKUP_BATCH_SIZE = 50
+DEVICE_NAME_LOOKUP_MAX_CANDIDATES = 5000
+
+
+async def _find_duplicate_device_name_keys(checks, mongo):
+    """Find existing duplicate names with bounded queries.
+
+    checks contains (admin_id, proposed_name, device_sn) tuples.
+    ASCII checks are batched. Any batch returning non-ASCII candidate
+    names falls back to the existing MongoDB method for that batch.
+    """
+    from bson import ObjectId
+
+    unique_checks = list(dict.fromkeys(
+        (str(admin_id), str(name).strip(), str(sn))
+        for admin_id, name, sn in checks
+        if admin_id and str(name or "").strip()
+    ))
+
+    duplicates = set()
+    candidate_count = 0
+
+    for offset in range(0, len(unique_checks), DEVICE_NAME_LOOKUP_BATCH_SIZE):
+        batch = unique_checks[offset:offset + DEVICE_NAME_LOOKUP_BATCH_SIZE]
+
+        # Preserve MongoDB's existing regex semantics for Unicode names.
+        if any(not name.isascii() for _, name, _ in batch):
+            for admin_id, name, sn in batch:
+                if await mongo.is_device_name_taken(
+                    admin_id, name, exclude_sn=sn
+                ):
+                    duplicates.add((admin_id, name, sn))
+            continue
+
+        clauses = []
+        for admin_id, name, sn in batch:
+            try:
+                admin_oid = ObjectId(admin_id)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Device-name uniqueness could not be verified.",
+                ) from exc
+
+            clauses.append({
+                "$and": [
+                    {"admin_id": admin_oid},
+                    {
+                        "name": {
+                            "$regex": f"^{re.escape(name)}$",
+                            "$options": "i",
+                        }
+                    },
+                    {"sn": {"$ne": sn}},
+                ]
+            })
+
+        cursor = mongo.devices.find(
+            {"$or": clauses},
+            {"_id": 0, "admin_id": 1, "name": 1, "sn": 1},
+        )
+        candidates = await cursor.to_list(
+            length=DEVICE_NAME_LOOKUP_MAX_CANDIDATES + 1
+        )
+
+        candidate_count += len(candidates)
+        if candidate_count > DEVICE_NAME_LOOKUP_MAX_CANDIDATES:
+            raise HTTPException(
+                status_code=503,
+                detail="Too many matching device-name records; retry with a smaller workbook.",
+            )
+
+        # MongoDB and Python regex engines can differ for Unicode case
+        # folding. If any candidate is non-ASCII, repeat this batch using
+        # the original MongoDB check rather than guessing.
+        if any(
+            not str(candidate.get("name") or "").isascii()
+            for candidate in candidates
+        ):
+            for admin_id, name, sn in batch:
+                if await mongo.is_device_name_taken(
+                    admin_id, name, exclude_sn=sn
+                ):
+                    duplicates.add((admin_id, name, sn))
+            continue
+
+        for admin_id, name, sn in batch:
+            pattern = re.compile(
+                f"^{re.escape(name)}$",
+                re.IGNORECASE,
+            )
+            if any(
+                str(candidate.get("admin_id") or "") == admin_id
+                and candidate.get("sn") != sn
+                and pattern.fullmatch(str(candidate.get("name") or ""))
+                for candidate in candidates
+            ):
+                duplicates.add((admin_id, name, sn))
+
+    return duplicates
+
+
+async def _prepare_device_name_import(content: bytes, account, mongo: MongoService):
+    """Parse workbook and resolve proposed names against current device records."""
+    try:
+        parsed = parse_device_name_workbook(content)
+    except ImportWorkbookError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    serials = list({
+        row["device_sn"]
+        for row in parsed["rows"]
+        if row["status"] == "ready" and row["device_sn"]
+    })
+
+    # Group in MongoDB so the application receives at most one result per
+    # serial, while retaining the count needed to detect duplicate records.
+    documents = {}
+    if serials:
+        pipeline = [
+            {"$match": {"sn": {"$in": serials}}},
+            {
+                "$group": {
+                    "_id": "$sn",
+                    "count": {"$sum": 1},
+                    "device": {
+                        "$first": {
+                            "admin_id": "$admin_id",
+                            "superuser_id": "$superuser_id",
+                            "user_id": "$user_id",
+                            "name": "$name",
+                        }
+                    },
+                }
+            },
+        ]
+
+        async for grouped in mongo.devices.aggregate(pipeline):
+            serial = grouped.get("_id")
+            if serial is None:
+                continue
+
+            documents[str(serial)] = {
+                "count": int(grouped.get("count") or 0),
+                "device": grouped.get("device") or {},
+            }
+
+    duplicate_checks = []
+    for candidate_row in parsed["rows"]:
+        if candidate_row["status"] != "ready":
+            continue
+
+        candidate_match = documents.get(candidate_row["device_sn"])
+        if not candidate_match or candidate_match["count"] != 1:
+            continue
+
+        candidate_device = candidate_match["device"]
+        if not _device_name_import_is_owned(account, candidate_device):
+            continue
+
+        candidate_admin_id = candidate_device.get("admin_id")
+        candidate_name = str(candidate_row.get("name") or "").strip()
+
+        if candidate_admin_id and candidate_name:
+            duplicate_checks.append((
+                str(candidate_admin_id),
+                candidate_name,
+                candidate_row["device_sn"],
+            ))
+
+    duplicate_name_keys = await _find_duplicate_device_name_keys(
+        duplicate_checks, mongo
+    )
+
+    rows = []
+    for original in parsed["rows"]:
+        row = dict(original)
+
+        if row["status"] != "ready":
+            rows.append(row)
+            continue
+
+        match = documents.get(row["device_sn"])
+
+        if not match:
+            row.update(
+                status="not_found",
+                reason="No registered device matches this exact base serial.",
+            )
+        elif match["count"] != 1:
+            row.update(
+                status="ambiguous",
+                reason="Multiple registered devices match this base serial.",
+            )
+        else:
+            device = match["device"]
+
+            if not _device_name_import_is_owned(account, device):
+                row.update(
+                    status="not_owned",
+                    reason="This device is not owned by or assigned to your account.",
+                )
+            else:
+                clean_name = str(row["name"] or "").strip()
+                admin_id = device.get("admin_id")
+
+                # Preserve the application's existing uniqueness scope:
+                # case-insensitive, trimmed names within the same admin.
+                if admin_id and (
+                    str(admin_id),
+                    clean_name,
+                    row["device_sn"],
+                ) in duplicate_name_keys:
+                    row.update(
+                        status="duplicate_name",
+                        reason=(
+                            "Another device under the same admin already uses "
+                            "this display name (case-insensitive)."
+                        ),
+                    )
+                else:
+                    row.update(
+                        status="ready",
+                        reason=None,
+                        current_name=str(device.get("name") or ""),
+                    )
+
+                # Internal-only scope used to detect duplicate proposed names
+                # in this workbook. It is removed before returning the result.
+                row["_name_scope"] = str(admin_id) if admin_id else None
+
+        rows.append(row)
+
+    # Two rows in one workbook must not introduce the same name under the
+    # same admin. Compare trimmed names case-insensitively, just like Mongo.
+    proposed_names = {}
+    for row in rows:
+        if row["status"] != "ready":
+            continue
+
+        scope = row.get("_name_scope")
+        clean_name = str(row.get("name") or "").strip()
+
+        if scope and clean_name:
+            key = (scope, clean_name.casefold())
+            proposed_names.setdefault(key, []).append(row)
+
+    for matching_rows in proposed_names.values():
+        if len(matching_rows) > 1:
+            for row in matching_rows:
+                row.update(
+                    status="duplicate_name",
+                    reason=(
+                        "The workbook contains the same proposed display name "
+                        "more than once for devices under the same admin."
+                    ),
+                )
+
+    for row in rows:
+        row.pop("_name_scope", None)
+
+    counts = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+
+    parsed["rows"] = rows
+    parsed["ready"] = counts.get("ready", 0)
+    parsed["invalid"] = counts.get("invalid", 0)
+    parsed["duplicate"] = counts.get("duplicate", 0)
+    parsed["duplicate_name"] = counts.get("duplicate_name", 0)
+    parsed["ambiguous"] = counts.get("ambiguous", 0)
+    parsed["not_found"] = counts.get("not_found", 0)
+    parsed["not_owned"] = counts.get("not_owned", 0)
+    parsed["total_rows"] = len(rows)
+    return parsed
+
+
+async def _read_device_name_import_upload(upload: UploadFile) -> bytes:
+    """Read at most the configured workbook limit plus one byte."""
+    try:
+        content = await upload.read(MAX_WORKBOOK_BYTES + 1)
+    finally:
+        await upload.close()
+
+    if not content:
+        raise HTTPException(status_code=400, detail="The uploaded workbook is empty.")
+
+    if len(content) > MAX_WORKBOOK_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Workbook exceeds the 10 MiB upload limit.",
+        )
+
+    return content
+
+
+@router.post("/devices/import-names/preview")
+async def preview_device_name_import(
+    file: UploadFile = File(...),
+    current_account=Depends(get_current_account),
+    mongo: MongoService = Depends(get_mongo_service),
+):
+    """
+    Validate an XLSX and preview exact device matches.
+    This endpoint never changes database records.
+    """
+    content = await _read_device_name_import_upload(file)
+    result = await _prepare_device_name_import(content, current_account, mongo)
+
+    logger.info(
+        "device_name_import_preview account=%s total=%s ready=%s",
+        getattr(current_account, "id", None),
+        result["total_rows"],
+        result["ready"],
+    )
+    return result
+
+
+async def _apply_device_name_import_update(
+    account,
+    device_sn: str,
+    name: str,
+    mongo: MongoService,
+) -> bool:
+    """Atomically update only name while the device is still owned by account."""
+    if isinstance(account, SuperUserInDB):
+        owner_field = "superuser_id"
+    elif isinstance(account, AdminInDB):
+        owner_field = "admin_id"
+    elif isinstance(account, UserInDB):
+        owner_field = "user_id"
+    else:
+        raise HTTPException(
+            status_code=403,
+            detail="Unsupported account type for device-name import.",
+        )
+
+    account_id = getattr(account, "id", None)
+    if account_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Account identifier is unavailable.",
+        )
+
+    try:
+        owner_id = (
+            account_id
+            if isinstance(account_id, ObjectId)
+            else ObjectId(str(account_id))
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Account identifier is invalid.",
+        ) from exc
+
+    result = await mongo.devices.update_one(
+        {
+            "sn": device_sn,
+            owner_field: owner_id,
+        },
+        {
+            "$set": {"name": name.strip()},
+        },
+    )
+
+    # matched_count remains 1 when the name was already identical.
+    if getattr(result, "matched_count", 0) != 1:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Device was not updated because it no longer matches "
+                "the authenticated account's ownership."
+            ),
+        )
+
+    return True
+
+
+@router.post("/devices/import-names/confirm")
+async def confirm_device_name_import(
+    file: UploadFile = File(...),
+    current_account=Depends(get_current_account),
+    mongo: MongoService = Depends(get_mongo_service),
+):
+    """
+    Re-parse and revalidate the uploaded workbook, then update only device.name.
+    Each database write atomically checks the current ownership field.
+    """
+    content = await _read_device_name_import_upload(file)
+    result = await _prepare_device_name_import(content, current_account, mongo)
+
+    updated_count = 0
+    failed_count = 0
+    final_rows = []
+
+    for row in result["rows"]:
+        output = dict(row)
+
+        if row["status"] != "ready":
+            final_rows.append(output)
+            continue
+
+        try:
+            await _apply_device_name_import_update(
+                current_account,
+                row["device_sn"],
+                row["name"],
+                mongo,
+            )
+            output.update(status="updated", reason=None)
+            updated_count += 1
+
+        except HTTPException as exc:
+            output.update(
+                status="failed",
+                reason=f"Update rejected ({exc.status_code}): {exc.detail}",
+            )
+            failed_count += 1
+
+        except Exception:
+            logger.exception(
+                "device_name_import_row_failed account=%s row=%s sn=%s",
+                getattr(current_account, "id", None),
+                row["row_number"],
+                row["device_sn"],
+            )
+            output.update(
+                status="failed",
+                reason="Unexpected error while updating this device.",
+            )
+            failed_count += 1
+
+        final_rows.append(output)
+
+    result["rows"] = final_rows
+    result["ready"] = 0
+    result["updated"] = updated_count
+    result["failed"] = failed_count
+
+    logger.info(
+        "device_name_import_confirm account=%s updated=%s failed=%s",
+        getattr(current_account, "id", None),
+        updated_count,
+        failed_count,
+    )
+    return result
